@@ -1,13 +1,16 @@
 # opencode-compact-when-idle
 
-OpenCode V2 plugin for long sessions with local models.
+[![test](https://github.com/lucajkaufmann/opencode-compact-when-idle/actions/workflows/test.yml/badge.svg)](https://github.com/lucajkaufmann/opencode-compact-when-idle/actions/workflows/test.yml)
 
-I run a 35B model on my Mac. With a 262k context, sessions got slow long before OpenCode compacted them, and after a
-compaction the model sometimes forgot why we had decided something. This plugin does two things about that:
+OpenCode V2 plugin that keeps the important decisions of a long session when the context is compacted. Made for local
+models.
 
-- It asks for a compaction at a fixed prompt size (128k tokens by default), also in the middle of a long tool run.
 - Before each compaction the model updates a short checkpoint: goal, decisions with reasons, open questions, next step
   and files. The checkpoint goes into the system prompt afterwards.
+- It asks for a compaction at a fixed prompt size (128k tokens by default), also in the middle of a long tool run.
+
+I use it with a 35B Qwen model on a Mac with 64 GB. I have no benchmark that shows better answers, so try it on your
+own sessions.
 
 If you only want earlier compaction, you don't need a plugin. Set `compaction.buffer` in your OpenCode config.
 
