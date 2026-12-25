@@ -1,49 +1,56 @@
 import { Plugin } from "@opencode/plugin"
-import {
-  buildCheckpointPrompt,
-  buildInSessionCheckpointPrompt,
-  cleanCheckpointReply,
-  DEFAULT_MAX_AGE_HOURS,
-  isUsableCheckpoint,
-  readCheckpoint,
-  writeCheckpoint,
-} from "./checkpoint.js"
-import { CheckpointSnapshots, lastCompletedCompactionID } from "./checkpoint-snapshots.js"
-import { isWaitingAfterFailedCompaction, measureCurrentPrompt, type SessionMessages } from "./context-usage.js"
-import { renderTranscript } from "./transcript.js"
+import { isWaitingAfterFailedCompaction, measureCurrentPrompt, repliesSinceCompaction, type SessionMessages } from "./context-usage.js"
+import { collectNotes, createNotes, findCompactInstructions, markFinished, renderNotes, type SessionNotes } from "./session-notes.js"
 
 /** About half of a 262144 token window, so everyday work stays fast. Override with the `thresholdTokens` plugin option. */
 const DEFAULT_THRESHOLD_TOKENS = 128_000
-/** Roughly 70k tokens of newest conversation; the local model must also hold the prompt and the answer. */
-const MAX_TRANSCRIPT_CHARS = 240_000
 
+/** A compaction that is needed again after this few replies did not help. */
+const QUICK_REFILL_REPLIES = 3
+/** After this many of them in a row the plugin stops asking. OpenCode still compacts at its own limit. */
+const MAX_QUICK_REFILLS = 3
+
+/**
+ * OpenCode writes one summary per compaction and carries it forward itself. These rules make that summary hold what a
+ * separate checkpoint would, without a second model request.
+ */
 const SUMMARY_RULES = `Additional rules for this summary:
+- At most 80 lines. Write every fact once and never repeat a line. Do not copy code or logs.
 - Write only what appears in the conversation. If something is unclear, write "(unknown)". Never infer.
 - Keep the user's latest request word for word under Requirements.
-- Keep user corrections word for word, for example "not X, but Y".
-- Under Important Context keep exact error messages and the last commands that were run, with their outcome.
-- The session checkpoint in the system prompt is from the previous compaction. Where the conversation is newer, the conversation wins.`
+- Decisions: one line each, with the reason. Keep every decision and rule from the user with its exact values, including old ones from an existing checkpoint, until the user changes it.
+- If the user corrected something, keep only the new value and mark it "(corrected)".
+- Under Important Context keep open questions, exact error messages and the last commands that were run, with their outcome.
+- Mark a technical claim that was not checked in this conversation with "(unverified)".`
 
-/** The checkpoint lives outside the project, so it is injected into the system prompt instead of being read by path. */
-function checkpointInjection(checkpoint: string): string {
-  return `Session checkpoint (CHECKPOINT), the source of truth for the current state. It is reloaded after every compaction:\n\n${checkpoint}`
+interface LooseMessage {
+  readonly content: unknown
+}
+
+function textOf(message: LooseMessage): string {
+  if (!Array.isArray(message.content)) return String(message.content ?? "")
+  return message.content.map((part: { text?: unknown }) => (typeof part.text === "string" ? part.text : "")).join("\n")
+}
+
+/** The newest compaction that has replaced the conversation. A running one does not count yet. */
+function lastCompletedCompactionID(messages: SessionMessages): string | undefined {
+  return messages.findLast((message) => message.type === "compaction" && message.status === "completed")?.id
 }
 
 export default Plugin.define({
   id: "compact-when-idle",
   async setup(ctx) {
-    const thresholdTokens = Number(ctx.options.thresholdTokens ?? DEFAULT_THRESHOLD_TOKENS)
-    const maxAgeHours = Number(ctx.options.maxAgeHours ?? DEFAULT_MAX_AGE_HOURS)
     const projectDirectory = String(ctx.location.directory)
-    const checkpointOptions = { maxAgeHours }
-    const snapshots = new CheckpointSnapshots((sessionID) => readCheckpoint(sessionID, checkpointOptions))
+    const thresholdTokens = Number(ctx.options.thresholdTokens ?? DEFAULT_THRESHOLD_TOKENS)
     // One request per measured reply, so a slow compaction cannot be requested twice.
     const lastRequestedFor = new Map<string, string>()
+    const quickRefills = new Map<string, number>()
+    const notesBySession = new Map<string, SessionNotes>()
+    const restoredBySession = new Map<string, { readonly compactionID: string; readonly text: string }>()
 
     type SessionID = Parameters<typeof ctx.session.context>[0]["sessionID"]
-    // Compaction and generate requests extend the primary request, so one type covers all three for the injection.
+    // Compaction and generate requests extend the primary request, so one type covers all three.
     type ModelRequest = Parameters<Parameters<typeof ctx.session.hook<"context">>[1]>[0]
-    type CompactionRequest = Parameters<Parameters<typeof ctx.session.hook<"compaction">>[1]>[0]
 
     /** Asks for a compaction when the last reply was over the threshold. */
     async function requestCompactionWhenOverThreshold(
@@ -57,85 +64,92 @@ export default Plugin.define({
       if (lastRequestedFor.get(sessionID) === measurement.messageID) return
 
       lastRequestedFor.set(sessionID, measurement.messageID)
+      const refills = repliesSinceCompaction(messages) <= QUICK_REFILL_REPLIES ? (quickRefills.get(sessionID) ?? 0) + 1 : 0
+      quickRefills.set(sessionID, refills)
+      if (refills > MAX_QUICK_REFILLS) {
+        console.warn("compact-when-idle: the context fills up again right after each compaction, not asking again")
+        return
+      }
       console.info(`compact-when-idle: last prompt had ${measurement.promptTokens} tokens (threshold ${thresholdTokens}), requesting compaction`)
       await ctx.session.compact(delivery ? { sessionID, delivery } : { sessionID })
     }
 
+    /** Runs before every request: a compaction hides messages that no later hook gets to see. */
+    function remember(sessionID: string, messages: SessionMessages): SessionNotes {
+      const notes = notesBySession.get(sessionID) ?? createNotes()
+      collectNotes(notes, messages)
+      notesBySession.set(sessionID, notes)
+      return notes
+    }
+
     /**
-     * Adds the session's checkpoint to the system prompt. Primary, compaction and generate requests get the same text at
-     * the same place, so all of them share one cached prefix on the local server.
+     * Puts the user's messages, the files used last, the Git status and loaded skills right in front of the summary. Behind it they could follow the
+     * user's newest message, which can be part of the summary. The text is built once per compaction and then stays the
+     * same, because a local server reuses its prompt cache only for an identical start.
      */
-    async function injectCheckpoint(request: ModelRequest, messages: SessionMessages): Promise<void> {
-      const checkpoint = await snapshots.textFor(request.sessionID, lastCompletedCompactionID(messages))
-      if (checkpoint.trim().length === 0) return
-      request.system.push({ type: "text", text: checkpointInjection(checkpoint) })
-    }
+    async function restoreAfterCompaction(request: ModelRequest, messages: SessionMessages): Promise<void> {
+      const compactionID = lastCompletedCompactionID(messages)
+      const summaryIndex = request.messages.findLastIndex((message) => textOf(message).startsWith("<conversation-checkpoint>"))
+      if (!compactionID || summaryIndex < 0) return
 
-    /** Asks the session itself, so the request continues the cached conversation instead of prefilling a transcript. */
-    async function generateCheckpointInSession(sessionID: SessionID, previousCheckpoint: string): Promise<string> {
-      const reply = await ctx.session.generate({ sessionID, prompt: buildInSessionCheckpointPrompt(previousCheckpoint) })
-      console.info(`compact-when-idle: checkpoint request reused ${reply.tokens.cache.read} cached prompt tokens`)
-      return cleanCheckpointReply(reply.text)
-    }
-
-    async function generateCheckpointFromTranscript(request: CompactionRequest, previousCheckpoint: string): Promise<string> {
-      const transcript = renderTranscript(request.messages, MAX_TRANSCRIPT_CHARS)
-      const { text } = await ctx.experimental.generate.text({
-        prompt: buildCheckpointPrompt(previousCheckpoint, transcript),
-        model: { providerID: request.model.providerID, id: request.model.id },
-      })
-      return cleanCheckpointReply(text)
+      let restored = restoredBySession.get(request.sessionID)
+      if (restored?.compactionID !== compactionID) {
+        const visible = request.messages.map(textOf).join("\n")
+        const standalone = request.messages.slice(summaryIndex + 1).map(textOf).join("\n")
+        const notes = notesBySession.get(request.sessionID) ?? createNotes()
+        restored = { compactionID, text: await renderNotes(notes, projectDirectory, visible, standalone) }
+        restoredBySession.set(request.sessionID, restored)
+      }
+      if (!restored.text) return
+      // OpenCode rebuilds a request message from its plain fields only when `metadata` is set, so it must be present.
+      request.messages.splice(summaryIndex, 0, { role: "user", content: [{ type: "text", text: restored.text }], metadata: {} })
     }
 
     // Fires only when the session finishes and waits for input. A long tool-calling run never gets there.
     const idleHook = await ctx.session.hook("experimental.idle", async ({ sessionID }) => {
-      await requestCompactionWhenOverThreshold(sessionID, await ctx.session.context({ sessionID }))
+      const messages = await ctx.session.context({ sessionID })
+      markFinished(remember(sessionID, messages))
+      await requestCompactionWhenOverThreshold(sessionID, messages)
     })
 
     const compactionHook = await ctx.session.hook("compaction", async (request) => {
-      // Rules go after the conversation: in the system prompt they would end the shared prefix right before it.
-      // OpenCode rebuilds a request message from its plain fields only when `metadata` is set, so it must be present.
-      request.messages.push({ role: "system", content: [{ type: "text", text: SUMMARY_RULES }], metadata: {} })
-
-      // A failed checkpoint must never block the compaction itself.
       try {
-        await injectCheckpoint(request, await ctx.session.context({ sessionID: request.sessionID }))
-
-        const previousCheckpoint = await readCheckpoint(request.sessionID, checkpointOptions)
-        let checkpoint = await generateCheckpointInSession(request.sessionID, previousCheckpoint).catch((error) => {
-          console.error("compact-when-idle: in-session checkpoint request failed, using a transcript", error)
-          return ""
-        })
-        if (!isUsableCheckpoint(checkpoint)) checkpoint = await generateCheckpointFromTranscript(request, previousCheckpoint)
-        if (isUsableCheckpoint(checkpoint)) await writeCheckpoint(projectDirectory, request.sessionID, checkpoint, checkpointOptions)
+        const messages = await ctx.session.context({ sessionID: request.sessionID })
+        remember(request.sessionID, messages)
+        await restoreAfterCompaction(request, messages)
       } catch (error) {
-        console.error("compact-when-idle: checkpoint update failed", error)
+        console.error("compact-when-idle: could not collect files and skills", error)
       }
+
+      const instructions = findCompactInstructions(request.system.map((part) => part.text).join("\n"))
+      const rules = instructions ? `${SUMMARY_RULES}\n\nThe user also asks for this in every summary:\n${instructions}` : SUMMARY_RULES
+      // Rules go after the conversation, so the local server can still reuse its prompt cache for everything before.
+      request.messages.push({ role: "system", content: [{ type: "text", text: rules }], metadata: {} })
     })
 
-    // Runs for requests the session makes on the side (OpenCode's /btw, keep-alive, this plugin's checkpoint request).
+    // Runs for requests on the side, such as /btw. They share the prompt cache of the session.
     const generateHook = await ctx.session.hook("generate", async (request) => {
       try {
-        await injectCheckpoint(request, await ctx.session.context({ sessionID: request.sessionID }))
+        await restoreAfterCompaction(request, await ctx.session.context({ sessionID: request.sessionID }))
       } catch (error) {
-        console.error("compact-when-idle: checkpoint injection failed", error)
+        console.error("compact-when-idle: could not restore files and skills", error)
       }
     })
 
-    // The `context` hook runs before every model call of the agent loop, including after a compaction. It adds the
-    // checkpoint to the system prompt and checks the size of the previous reply, which catches long tool runs that
-    // never reach the idle hook.
-    const contextHook = await ctx.session.hook("context", async (event) => {
+    // Runs before every model call of the agent loop, so it catches long tool runs that never reach the idle hook.
+    const contextHook = await ctx.session.hook("context", async (request) => {
+      const { sessionID } = request
       try {
-        const messages = await ctx.session.context({ sessionID: event.sessionID })
+        const messages = await ctx.session.context({ sessionID })
+        remember(sessionID, messages)
         // Not awaited: the compaction request belongs to the run this hook is part of, so waiting could deadlock.
         // "steer" delivers it at the next step of the running session instead of after it has gone idle.
-        requestCompactionWhenOverThreshold(event.sessionID, messages, "steer").catch((error) => {
+        requestCompactionWhenOverThreshold(sessionID, messages, "steer").catch((error) => {
           console.error("compact-when-idle: compaction request failed", error)
         })
-        await injectCheckpoint(event, messages)
+        await restoreAfterCompaction(request, messages)
       } catch (error) {
-        console.error("compact-when-idle: checkpoint injection failed", error)
+        console.error("compact-when-idle: could not prepare the request", error)
       }
     })
 

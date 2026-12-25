@@ -1,18 +1,36 @@
 {
   "name": "opencode-compact-when-idle",
-  "version": "1.0.0",
-  "description": "OpenCode plugin that compacts early and keeps a checkpoint per session, made for local models",
+  "version": "1.1.0",
+  "description": "OpenCode plugin that restores your messages, files and skills after a compaction, made for local models",
   "author": "Luca Kaufmann",
   "license": "MIT",
   "type": "module",
-  "repository": { "type": "git", "url": "git+https://github.com/lucajkaufmann/opencode-compact-when-idle.git" },
-  "keywords": ["opencode", "opencode-plugin", "compaction", "local-llm"],
-  "exports": { ".": "./src/index.ts" },
-  "files": ["src"],
-  "scripts": {
-    "build": "tsc -p .",
-    "test": "npm run build && node --test test/*.mjs"
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lucajkaufmann/opencode-compact-when-idle.git"
   },
-  "dependencies": { "@opencode/plugin": "^2.4.4" },
-  "devDependencies": { "@types/node": "^26.6.11", "typescript": "^7.0.2" }
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "compaction",
+    "local-llm"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "compile": "tsc -p .",
+    "test": "npm run compile && node --test test/*.mjs",
+    "bench": "node bench/run.mjs"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.4.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
 }

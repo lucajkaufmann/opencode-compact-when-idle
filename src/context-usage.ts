@@ -26,13 +26,18 @@ export function measureCurrentPrompt(messages: SessionMessages): PromptMeasureme
   return undefined
 }
 
+/** Replies since the last compaction, or Infinity when the session was never compacted. */
+export function repliesSinceCompaction(messages: SessionMessages): number {
+  const lastCompactionIndex = messages.findLastIndex((message) => message.type === "compaction")
+  if (lastCompactionIndex < 0) return Number.POSITIVE_INFINITY
+  return messages.slice(lastCompactionIndex + 1).filter((message) => message.type === "assistant").length
+}
+
 /** After a failed compaction, wait for this many replies before asking again, so a failure does not repeat every step. */
 const REPLIES_BEFORE_RETRY = 10
 
 export function isWaitingAfterFailedCompaction(messages: SessionMessages): boolean {
-  const lastCompactionIndex = messages.findLastIndex((message) => message.type === "compaction")
-  const lastCompaction = messages[lastCompactionIndex]
+  const lastCompaction = messages.findLast((message) => message.type === "compaction")
   if (lastCompaction?.type !== "compaction" || lastCompaction.status !== "failed") return false
-  const replies = messages.slice(lastCompactionIndex + 1).filter((message) => message.type === "assistant")
-  return replies.length < REPLIES_BEFORE_RETRY
+  return repliesSinceCompaction(messages) < REPLIES_BEFORE_RETRY
 }
